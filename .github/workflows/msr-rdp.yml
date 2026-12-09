@@ -1,0 +1,372 @@
+name: MSR Cinema Auto-RDP (Tailscale + SSH + Server)
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: 'Session duration in minutes (max 340)'
+        required: false
+        default: '340'
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: msr-cinema-rdp
+  cancel-in-progress: true
+
+jobs:
+  rdp:
+    runs-on: windows-2022
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      GH_RUN_ID: ${{ github.run_id }}
+      GH_RUN_NUM: ${{ github.run_number }}
+      MSR_STATE_KEY: ${{ secrets.MSR_STATE_KEY }}
+
+    steps:
+      - name: 1. Prepare Encrypted State Publisher, RDP & OpenSSH
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+          # Reusable live-state publisher -> encrypts JSON payload with MSR_STATE_KEY (ChaCha20 + HMAC-SHA256)
+          # and stores it in release tag `msr-live-state` so sensitive URLs/tokens are never visible publicly.
+          $helper = @'
+          param(
+            [string]$Stage = 'starting',
+            [string]$Msg = '',
+            [string]$AuthUrl = '',
+            [string]$TailscaleIp = '',
+            [string]$AppUrl = '',
+            [string]$AppToken = ''
+          )
+          $ErrorActionPreference = 'Continue'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $tok  = $env:GH_TOKEN
+          $repo = $env:GH_REPO
+          if (-not $tok -or -not $repo) { return }
+
+          Add-Type -Language CSharp -TypeDefinition @"
+          using System;
+          using System.Security.Cryptography;
+          using System.Text;
+
+          public static class MsrCrypto {
+              static uint Rotl(uint v, int c) { return (v << c) | (v >> (32 - c)); }
+              static void QR(uint[] x, int a, int b, int c, int d) {
+                  x[a] += x[b]; x[d] = Rotl(x[d] ^ x[a], 16);
+                  x[c] += x[d]; x[b] = Rotl(x[b] ^ x[c], 12);
+                  x[a] += x[b]; x[d] = Rotl(x[d] ^ x[a], 8);
+                  x[c] += x[d]; x[b] = Rotl(x[b] ^ x[c], 7);
+              }
+              static byte[] ChaCha20(byte[] key, byte[] nonce, uint counter, byte[] input) {
+                  uint[] state = new uint[16];
+                  state[0] = 0x61707865; state[1] = 0x3320646e; state[2] = 0x79622d32; state[3] = 0x6b206574;
+                  for (int i = 0; i < 8; i++) state[4 + i] = BitConverter.ToUInt32(key, i * 4);
+                  state[12] = counter;
+                  for (int i = 0; i < 3; i++) state[13 + i] = BitConverter.ToUInt32(nonce, i * 4);
+                  byte[] output = new byte[input.Length];
+                  uint[] w = new uint[16];
+                  byte[] ks = new byte[64];
+                  for (int off = 0; off < input.Length; off += 64) {
+                      Array.Copy(state, w, 16);
+                      for (int r = 0; r < 10; r++) {
+                          QR(w, 0, 4, 8, 12); QR(w, 1, 5, 9, 13); QR(w, 2, 6, 10, 14); QR(w, 3, 7, 11, 15);
+                          QR(w, 0, 5, 10, 15); QR(w, 1, 6, 11, 12); QR(w, 2, 7, 8, 13); QR(w, 3, 4, 9, 14);
+                      }
+                      for (int i = 0; i < 16; i++) {
+                          uint v = w[i] + state[i];
+                          ks[i * 4] = (byte)(v & 0xff); ks[i * 4 + 1] = (byte)((v >> 8) & 0xff);
+                          ks[i * 4 + 2] = (byte)((v >> 16) & 0xff); ks[i * 4 + 3] = (byte)((v >> 24) & 0xff);
+                      }
+                      int take = Math.Min(64, input.Length - off);
+                      for (int i = 0; i < take; i++) output[off + i] = (byte)(input[off + i] ^ ks[i]);
+                      state[12]++;
+                  }
+                  return output;
+              }
+              public static string Encrypt(string masterKey, string plainText) {
+                  byte[] encKey, macKey;
+                  using (var sha = SHA256.Create()) {
+                      encKey = sha.ComputeHash(Encoding.UTF8.GetBytes("msr-enc:" + masterKey));
+                      macKey = sha.ComputeHash(Encoding.UTF8.GetBytes("msr-mac:" + masterKey));
+                  }
+                  byte[] nonce = new byte[12];
+                  RandomNumberGenerator.Fill(nonce);
+                  byte[] plain = Encoding.UTF8.GetBytes(plainText);
+                  byte[] ct = ChaCha20(encKey, nonce, 1, plain);
+                  byte[] prefix = Encoding.ASCII.GetBytes("MSR-ENC-V1");
+                  byte[] macIn = new byte[prefix.Length + nonce.Length + ct.Length];
+                  Buffer.BlockCopy(prefix, 0, macIn, 0, prefix.Length);
+                  Buffer.BlockCopy(nonce, 0, macIn, prefix.Length, nonce.Length);
+                  Buffer.BlockCopy(ct, 0, macIn, prefix.Length + nonce.Length, ct.Length);
+                  byte[] tag;
+                  using (var hm = new HMACSHA256(macKey)) { tag = hm.ComputeHash(macIn); }
+                  byte[] blob = new byte[12 + 32 + ct.Length];
+                  Buffer.BlockCopy(nonce, 0, blob, 0, 12);
+                  Buffer.BlockCopy(tag, 0, blob, 12, 32);
+                  Buffer.BlockCopy(ct, 0, blob, 44, ct.Length);
+                  return "MSR-ENC-V1:" + Convert.ToBase64String(blob);
+              }
+          }
+          "@ -ErrorAction SilentlyContinue
+
+          $headers = @{
+            Authorization          = "Bearer $tok"
+            Accept                 = 'application/vnd.github+json'
+            'X-GitHub-Api-Version' = '2022-11-28'
+            'User-Agent'           = 'MSR-Cinema-AutoRDP'
+          }
+          $sshCmd = if ($TailscaleIp) { "ssh RDP@$TailscaleIp" } else { '' }
+          $payload = [ordered]@{
+            runId       = [int64]$env:GH_RUN_ID
+            runNumber   = [int]$env:GH_RUN_NUM
+            stage       = $Stage
+            msg         = $Msg
+            authUrl     = $AuthUrl
+            tailscaleIp = $TailscaleIp
+            ssh         = $sshCmd
+            appUrl      = $AppUrl
+            appToken    = $AppToken
+            updatedAt   = (Get-Date).ToUniversalTime().ToString('o')
+          } | ConvertTo-Json -Compress
+
+          $sk = if ($env:MSR_STATE_KEY) { $env:MSR_STATE_KEY.Trim() } else { '' }
+          if (-not $sk) { return }
+          $bodyText = [MsrCrypto]::Encrypt($sk, $payload)
+
+          $tag = 'msr-live-state'
+          $relId = $null
+          try {
+            $cur = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/tags/$tag" -Headers $headers -TimeoutSec 15
+            $relId = $cur.id
+          } catch {}
+
+          $bodyObj = @{
+            tag_name   = $tag
+            name       = 'Live State'
+            body       = $bodyText
+            draft      = $false
+            prerelease = $true
+          } | ConvertTo-Json -Depth 4
+          $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($bodyObj)
+
+          try {
+            if ($relId) {
+              Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/$relId" -Method Patch -Headers $headers -ContentType 'application/json; charset=utf-8' -Body $bodyBytes -TimeoutSec 15 | Out-Null
+            } else {
+              Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases" -Method Post -Headers $headers -ContentType 'application/json; charset=utf-8' -Body $bodyBytes -TimeoutSec 15 | Out-Null
+            }
+          } catch {
+            Write-Host '[INFO] Live-state sync retry pending.'
+          }
+          '@
+          [IO.File]::WriteAllText('C:\msr-live-helper.ps1', $helper, (New-Object Text.UTF8Encoding($false)))
+
+          & 'C:\msr-live-helper.ps1' -Stage 'starting' -Msg 'جاري تهيئة السيرفر وتفعيل SSH…'
+
+          powercfg -setactive SCHEME_MIN 2>$null
+          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+          Set-MpPreference -DisableIOAVProtection $true -ErrorAction SilentlyContinue
+
+          $pwText = if ($env:RDP_PASSWORD) { $env:RDP_PASSWORD } else { -join ((1..24) | ForEach-Object { [char](Get-Random -Min 48 -Max 122) }) }
+          $secPw = ConvertTo-SecureString $pwText -AsPlainText -Force
+          if (Get-LocalUser -Name 'RDP' -ErrorAction SilentlyContinue) {
+            Set-LocalUser -Name 'RDP' -Password $secPw
+          } else {
+            New-LocalUser -Name 'RDP' -Password $secPw -FullName 'MSR RDP' -PasswordNeverExpires:$true | Out-Null
+          }
+          Add-LocalGroupMember -Group 'Administrators' -Member 'RDP' -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group 'Remote Desktop Users' -Member 'RDP' -ErrorAction SilentlyContinue
+
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name 'fDenyTSConnections' -Value 0
+          $tsPol = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+          New-Item -Path $tsPol -Force | Out-Null
+          Set-ItemProperty -Path $tsPol -Name 'AVC444ModePreferred' -Type DWord -Value 1
+          Set-ItemProperty -Path $tsPol -Name 'AVCHardwareEncodePreferred' -Type DWord -Value 1
+          Set-ItemProperty -Path $tsPol -Name 'fEnableWddmDriver' -Type DWord -Value 1
+          Set-ItemProperty -Path $tsPol -Name 'MinEncryptionLevel' -Type DWord -Value 2
+          Set-ItemProperty -Path $tsPol -Name 'ColorDepth' -Type DWord -Value 4
+
+          $sshd = Get-Service -Name sshd -ErrorAction SilentlyContinue
+          if (-not $sshd) {
+            Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 -ErrorAction SilentlyContinue | Out-Null
+          }
+          Set-Service -Name sshd -StartupType Automatic -ErrorAction SilentlyContinue
+          Start-Service -Name sshd -ErrorAction SilentlyContinue
+          New-Item -Path 'HKLM:\SOFTWARE\OpenSSH' -Force | Out-Null
+          New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name 'DefaultShell' -Value 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -PropertyType String -Force | Out-Null
+          Write-Host '[1/4] Environment & SSH configured.'
+
+      - name: 2. Install & Connect Tailscale
+        shell: pwsh
+        env:
+          TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+          $tsExe = @('C:\Program Files\Tailscale\tailscale.exe', 'C:\Program Files (x86)\Tailscale\tailscale.exe') |
+            Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $tsExe) {
+            $msi = "$env:TEMP\tailscale-setup.msi"
+            & curl.exe -sL --retry 3 -o $msi 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi'
+            Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn TS_UNATTENDEDMODE=always TS_NOLAUNCH=1" -Wait
+            $tsExe = @('C:\Program Files\Tailscale\tailscale.exe', 'C:\Program Files (x86)\Tailscale\tailscale.exe') |
+              Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $tsExe) { throw 'Tailscale install failed' }
+
+          function Get-TsIp {
+            $nic = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+              Where-Object { $_.IPAddress -match '^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.' } |
+              Select-Object -First 1 -ExpandProperty IPAddress
+            if ($nic) { return $nic.Trim() }
+            $ip = (& $tsExe ip -4 2>$null | Select-Object -First 1)
+            if ($ip -and $ip -match '^100\.') { return $ip.Trim() }
+            return ''
+          }
+
+          $tsName = "msr-rdp-$env:GH_RUN_NUM"
+          $tsIp = ''
+
+          if ($env:TS_AUTHKEY -and $env:TS_AUTHKEY.Trim().Length -gt 10) {
+            & 'C:\msr-live-helper.ps1' -Stage 'starting' -Msg 'جاري الاتصال التلقائي بـ Tailscale…'
+            $p = Start-Process -FilePath $tsExe -ArgumentList @('up', "--authkey=$($env:TS_AUTHKEY.Trim())", "--hostname=$tsName", '--unattended', '--accept-dns=false', '--reset') -PassThru -WindowStyle Hidden
+            for ($i = 0; $i -lt 25 -and -not $tsIp; $i++) {
+              Start-Sleep -Seconds 1
+              $tsIp = Get-TsIp
+            }
+            if (-not $tsIp -and -not $p.HasExited) {
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          if (-not $tsIp) {
+            $tsOut = 'C:\ts-up-out.log'
+            $tsErr = 'C:\ts-up-err.log'
+            Remove-Item $tsOut, $tsErr -Force -ErrorAction SilentlyContinue
+            Start-Process -FilePath $tsExe -ArgumentList @('up', "--hostname=$tsName", '--unattended', '--accept-dns=false', '--reset') `
+              -RedirectStandardOutput $tsOut -RedirectStandardError $tsErr -WindowStyle Hidden | Out-Null
+
+            $publishedUrl = ''
+            for ($i = 0; $i -lt 300 -and -not $tsIp; $i++) {
+              Start-Sleep -Seconds 1
+              $tsIp = Get-TsIp
+              if ($tsIp) { break }
+              if (-not $publishedUrl) {
+                $txt = ''
+                if (Test-Path $tsOut) { $txt += (Get-Content $tsOut -Raw -ErrorAction SilentlyContinue) + "`n" }
+                if (Test-Path $tsErr) { $txt += (Get-Content $tsErr -Raw -ErrorAction SilentlyContinue) }
+                if ($txt -match 'https://login\.tailscale\.com/a/[A-Za-z0-9_-]+') {
+                  $publishedUrl = $Matches[0]
+                  Write-Host "::add-mask::$publishedUrl"
+                  & 'C:\msr-live-helper.ps1' -Stage 'tailscale_auth' -Msg 'اضغط «سجّل في Tailscale» للموافقة على السيرفر…' -AuthUrl $publishedUrl
+                }
+              }
+            }
+            Remove-Item $tsOut, $tsErr -Force -ErrorAction SilentlyContinue
+          }
+
+          if (-not $tsIp) {
+            & 'C:\msr-live-helper.ps1' -Stage 'stopped' -Msg 'انتهت مهلة تسجيل دخول Tailscale — أعد المحاولة.'
+            throw 'Tailscale timeout'
+          }
+
+          Write-Host "::add-mask::$tsIp"
+          Remove-NetFirewallRule -DisplayName 'MSR SSH (Tailscale)','MSR RDP (Tailscale)' -ErrorAction SilentlyContinue
+          New-NetFirewallRule -DisplayName 'MSR SSH (Tailscale)' -Direction Inbound -Protocol TCP -LocalPort 22 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+          New-NetFirewallRule -DisplayName 'MSR RDP (Tailscale)' -Direction Inbound -Protocol TCP -LocalPort 3389 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+          "TS_IP=$tsIp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host '[2/4] Private mesh network connected.'
+
+      - name: 3. Deploy Latest MSR Cinema Server
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $tsIp = $env:TS_IP
+          Write-Host "::add-mask::$tsIp"
+          & 'C:\msr-live-helper.ps1' -Stage 'deploying' -Msg 'جاري تنزيل أحدث حزمة MSR Cinema وتشغيل المحركات…' -TailscaleIp $tsIp
+
+          $headers = @{
+            Authorization          = "Bearer $env:GH_TOKEN"
+            Accept                 = 'application/vnd.github+json'
+            'X-GitHub-Api-Version' = '2022-11-28'
+            'User-Agent'           = 'MSR-Cinema-AutoRDP'
+          }
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:GH_REPO/releases/tags/rdp-kit-latest" -Headers $headers -TimeoutSec 30
+          $zips = @($rel.assets | Where-Object { $_.name -like '*.zip' } | Sort-Object name)
+          if ($zips.Count -eq 0) { throw 'No release zip assets found' }
+
+          $kitDir = 'C:\MSR-RDP-Server'
+          if (Test-Path $kitDir) { Remove-Item $kitDir -Recurse -Force -ErrorAction SilentlyContinue }
+          New-Item -ItemType Directory -Path $kitDir -Force | Out-Null
+
+          foreach ($asset in $zips) {
+            $zipPath = Join-Path $env:TEMP $asset.name
+            Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
+            & curl.exe -fSL --retry 3 `
+              -H "Authorization: Bearer $env:GH_TOKEN" `
+              -H "Accept: application/octet-stream" `
+              -o $zipPath $asset.url
+            if (-not (Test-Path $zipPath)) { throw "Download failed: $($asset.name)" }
+            Expand-Archive -Path $zipPath -DestinationPath $kitDir -Force
+            Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
+          }
+          if (-not (Test-Path "$kitDir\start-rdp.ps1")) { throw 'start-rdp.ps1 missing' }
+
+          & 'C:\msr-live-helper.ps1' -Stage 'deploying' -Msg 'جاري تشغيل محركات البث وأنفاق Cloudflare السريعة…' -TailscaleIp $tsIp
+          # Redirect startup stdout so session URLs & IPs are never written into public logs
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$kitDir\start-rdp.ps1" *> 'C:\msr-start.log'
+
+          $appUrl = if (Test-Path 'C:\cloudflared\cf_app_url.txt') { (Get-Content 'C:\cloudflared\cf_app_url.txt' -Raw).Trim() } else { '' }
+          $appTok = if (Test-Path 'C:\cloudflared\cf_app_token.txt') { (Get-Content 'C:\cloudflared\cf_app_token.txt' -Raw).Trim() } else { '' }
+          if (-not $appTok -and (Test-Path 'C:\msr-app\data\settings.json')) {
+            try { $appTok = (Get-Content 'C:\msr-app\data\settings.json' -Raw | ConvertFrom-Json).lanToken } catch {}
+          }
+          if ($appUrl) { Write-Host "::add-mask::$appUrl" }
+          if ($appTok) { Write-Host "::add-mask::$appTok" }
+
+          & 'C:\msr-live-helper.ps1' -Stage 'ready' -Msg 'السيرفر جاهز ومتصل بأقصى سرعة ✓' -TailscaleIp $tsIp -AppUrl $appUrl -AppToken $appTok
+          Write-Host '[3/4] Media server deployed and encrypted state published.'
+
+      - name: 4. Keep Alive
+        shell: pwsh
+        env:
+          DURATION_MIN: ${{ inputs.duration_minutes || '340' }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $mins = 340
+          if ($env:DURATION_MIN -match '^\d+$') { $mins = [math]::Min([math]::Max([int]$env:DURATION_MIN, 10), 340) }
+          $endAt = (Get-Date).AddMinutes($mins)
+          $tsIp = $env:TS_IP
+          $lastAppUrl = if (Test-Path 'C:\cloudflared\cf_app_url.txt') { (Get-Content 'C:\cloudflared\cf_app_url.txt' -Raw).Trim() } else { '' }
+          Write-Host "[4/4] Session active ($mins min)."
+
+          while ((Get-Date) -lt $endAt) {
+            Start-Sleep -Seconds 60
+            $curAppUrl = if (Test-Path 'C:\cloudflared\cf_app_url.txt') { (Get-Content 'C:\cloudflared\cf_app_url.txt' -Raw).Trim() } else { '' }
+            if ($curAppUrl -and $curAppUrl -ne $lastAppUrl) {
+              $lastAppUrl = $curAppUrl
+              Write-Host "::add-mask::$curAppUrl"
+              $appTok = if (Test-Path 'C:\cloudflared\cf_app_token.txt') { (Get-Content 'C:\cloudflared\cf_app_token.txt' -Raw).Trim() } else { '' }
+              if ($appTok) { Write-Host "::add-mask::$appTok" }
+              & 'C:\msr-live-helper.ps1' -Stage 'ready' -Msg 'السيرفر جاهز ومتصل ✓' -TailscaleIp $tsIp -AppUrl $curAppUrl -AppToken $appTok
+            }
+          }
+
+      - name: 5. Cleanup
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path 'C:\msr-live-helper.ps1') {
+            & 'C:\msr-live-helper.ps1' -Stage 'stopped' -Msg 'انتهت جلسة الـ RDP'
+          }
