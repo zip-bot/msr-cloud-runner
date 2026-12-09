@@ -204,6 +204,7 @@ jobs:
           New-Item -Path 'HKLM:\SOFTWARE\OpenSSH' -Force | Out-Null
           New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name 'DefaultShell' -Value 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -PropertyType String -Force | Out-Null
           Write-Host '[1/4] Environment & SSH configured.'
+          exit 0
 
       - name: 2. Install & Connect Tailscale
         shell: pwsh
@@ -230,6 +231,7 @@ jobs:
               Select-Object -First 1 -ExpandProperty IPAddress
             if ($nic) { return $nic.Trim() }
             $ip = (& $tsExe ip -4 2>$null | Select-Object -First 1)
+            $global:LASTEXITCODE = 0
             if ($ip -and $ip -match '^100\.') { return $ip.Trim() }
             return ''
           }
@@ -286,6 +288,7 @@ jobs:
           New-NetFirewallRule -DisplayName 'MSR RDP (Tailscale)' -Direction Inbound -Protocol TCP -LocalPort 3389 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
           "TS_IP=$tsIp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host '[2/4] Private mesh network connected.'
+          exit 0
 
       - name: 3. Deploy Latest MSR Cinema Server
         shell: pwsh
@@ -337,6 +340,7 @@ jobs:
 
           & 'C:\msr-live-helper.ps1' -Stage 'ready' -Msg 'السيرفر جاهز ومتصل بأقصى سرعة ✓' -TailscaleIp $tsIp -AppUrl $appUrl -AppToken $appTok
           Write-Host '[3/4] Media server deployed and encrypted state published.'
+          exit 0
 
       - name: 4. Keep Alive
         shell: pwsh
@@ -362,6 +366,7 @@ jobs:
               & 'C:\msr-live-helper.ps1' -Stage 'ready' -Msg 'السيرفر جاهز ومتصل ✓' -TailscaleIp $tsIp -AppUrl $curAppUrl -AppToken $appTok
             }
           }
+          exit 0
 
       - name: 5. Cleanup
         if: always()
