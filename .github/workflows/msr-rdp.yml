@@ -158,14 +158,22 @@ jobs:
           } | ConvertTo-Json -Depth 4
           $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($bodyObj)
 
-          try {
-            if ($relId) {
-              Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/$relId" -Method Patch -Headers $headers -ContentType 'application/json; charset=utf-8' -Body $bodyBytes -TimeoutSec 15 | Out-Null
-            } else {
-              Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases" -Method Post -Headers $headers -ContentType 'application/json; charset=utf-8' -Body $bodyBytes -TimeoutSec 15 | Out-Null
+          # Retry: a single failed PATCH used to leave the phone waiting on "deploying" forever.
+          for ($try = 1; $try -le 5; $try++) {
+            try {
+              if (-not $relId) {
+                try { $relId = (Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/tags/$tag" -Headers $headers -TimeoutSec 15).id } catch {}
+              }
+              if ($relId) {
+                Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/$relId" -Method Patch -Headers $headers -ContentType 'application/json; charset=utf-8' -Body $bodyBytes -TimeoutSec 15 | Out-Null
+              } else {
+                Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases" -Method Post -Headers $headers -ContentType 'application/json; charset=utf-8' -Body $bodyBytes -TimeoutSec 15 | Out-Null
+              }
+              break
+            } catch {
+              Write-Host "[INFO] Live-state sync attempt $try failed; retrying."
+              Start-Sleep -Seconds (3 * $try)
             }
-          } catch {
-            Write-Host '[INFO] Live-state sync retry pending.'
           }
           '@
           [IO.File]::WriteAllText('C:\msr-live-helper.ps1', $helper, (New-Object Text.UTF8Encoding($false)))
@@ -354,11 +362,15 @@ jobs:
           $tsIp = $env:TS_IP
           $lastAppUrl = if (Test-Path 'C:\cloudflared\cf_app_url.txt') { (Get-Content 'C:\cloudflared\cf_app_url.txt' -Raw).Trim() } else { '' }
           Write-Host "[4/4] Session active ($mins min)."
+          $tick = 0
 
           while ((Get-Date) -lt $endAt) {
             Start-Sleep -Seconds 60
             $curAppUrl = if (Test-Path 'C:\cloudflared\cf_app_url.txt') { (Get-Content 'C:\cloudflared\cf_app_url.txt' -Raw).Trim() } else { '' }
-            if ($curAppUrl -and $curAppUrl -ne $lastAppUrl) {
+            $tick = [int]$tick + 1
+            # Re-publish "ready" when the tunnel URL changes AND every 3 minutes, so a lost update
+            # (or a phone that opened late) always finds the server ready.
+            if ($curAppUrl -and ($curAppUrl -ne $lastAppUrl -or ($tick % 3) -eq 0)) {
               $lastAppUrl = $curAppUrl
               Write-Host "::add-mask::$curAppUrl"
               $appTok = if (Test-Path 'C:\cloudflared\cf_app_token.txt') { (Get-Content 'C:\cloudflared\cf_app_token.txt' -Raw).Trim() } else { '' }
