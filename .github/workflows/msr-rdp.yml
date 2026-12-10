@@ -163,12 +163,12 @@ jobs:
             'X-GitHub-Api-Version' = '2022-11-28'
             'User-Agent'           = 'MSR-Cinema-AutoRDP'
           }
-          if ($Stage -eq 'stopped') {
+          if ($Stage -eq 'stopped' -or $Stage -eq 'ready') {
             try {
               $curRel = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/tags/msr-live-state" -Headers $relHeaders -TimeoutSec 10
-              if ($curRel -and $curRel.name -and $curRel.name -notlike "*run-$($env:GH_RUN_NUM)*") {
-                # Only overwrite if no newer run has taken over
-                $runCheck = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/actions/workflows/msr-rdp.yml/runs?per_page=3" -Headers $relHeaders -TimeoutSec 10
+              if ($curRel -and $curRel.name -and $curRel.name -match 'run-(\d+)' -and [int]$Matches[1] -gt [int]$env:GH_RUN_NUM) {
+                # Only publish if no newer active run has taken over
+                $runCheck = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/actions/workflows/msr-rdp.yml/runs?per_page=4" -Headers $relHeaders -TimeoutSec 10
                 $hasNewer = @($runCheck.workflow_runs | Where-Object { $_.id -gt [int64]$env:GH_RUN_ID -and $_.status -ne 'completed' }).Count -gt 0
                 if ($hasNewer) { $shouldPublish = $false }
               }
