@@ -402,6 +402,9 @@ jobs:
           Remove-NetFirewallRule -DisplayName 'MSR SSH (Tailscale)','MSR RDP (Tailscale)' -ErrorAction SilentlyContinue
           New-NetFirewallRule -DisplayName 'MSR SSH (Tailscale)' -Direction Inbound -Protocol TCP -LocalPort 22 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
           New-NetFirewallRule -DisplayName 'MSR RDP (Tailscale)' -Direction Inbound -Protocol TCP -LocalPort 3389 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+          # Sister servers copy torrents from each other over the tailnet (lt_stream _sister_loop).
+          Remove-NetFirewallRule -DisplayName 'MSR qBit peers (Tailscale)' -ErrorAction SilentlyContinue
+          New-NetFirewallRule -DisplayName 'MSR qBit peers (Tailscale)' -Direction Inbound -Protocol TCP -LocalPort 32015 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
           "TS_IP=$tsIp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host '[2/4] Private mesh network connected.'
           exit 0
