@@ -1,0 +1,275 @@
+name: MSR VPN
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'vpn = start VPN runner agent, probe = WARP/IP lab test'
+        type: choice
+        options: [vpn, probe]
+        default: vpn
+      force:
+        description: 'Start even if a fresh run is active (used for handoff)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: msr-vpn-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    outputs:
+      start: ${{ steps.chk.outputs.start }}
+    steps:
+      - name: Check active MSR VPN runs
+        id: chk
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GH_RUN_ID: ${{ github.run_id }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          from datetime import datetime, timezone
+
+          repo = os.environ["GH_REPO"]
+          tok = os.environ["GH_TOKEN"]
+          my_id = int(os.environ["GH_RUN_ID"])
+          force = (os.environ.get("FORCE") or "").strip().lower() == "true"
+          if force:
+              print("force=true -> start")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                  f.write("start=true\n")
+              raise SystemExit(0)
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/actions/workflows/msr-vpn.yml/runs?per_page=10",
+              headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json", "User-Agent": "msr-vpn-guard"},
+          )
+          with urllib.request.urlopen(req, timeout=20) as r:
+              runs = json.loads(r.read().decode("utf-8")).get("workflow_runs", [])
+          now = datetime.now(timezone.utc)
+          fresh = None
+          for run in runs:
+              if int(run.get("id", 0)) == my_id:
+                  continue
+              if run.get("status") in ("queued", "in_progress", "waiting", "pending", "requested"):
+                  c = datetime.fromisoformat(run["created_at"].replace("Z", "+00:00"))
+                  age_min = (now - c).total_seconds() / 60.0
+                  if age_min < 315.0:
+                      fresh = (run.get("id"), age_min)
+                      break
+          if fresh:
+              print(f"fresh active run {fresh[0]} age={fresh[1]:.1f}m -> skip")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                  f.write("start=false\n")
+          else:
+              print("no fresh active run -> start")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                  f.write("start=true\n")
+          PY
+
+  vpn:
+    needs: guard
+    if: needs.guard.outputs.start == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      GH_RUN_ID: ${{ github.run_id }}
+      GH_RUN_NUM: ${{ github.run_number }}
+      MSR_STATE_KEY: ${{ secrets.MSR_STATE_KEY }}
+      TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+      VPN_MODE: ${{ inputs.mode }}
+      VPN_DURATION_MIN: '340'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - name: 1. Prepare runner files and Tailscale
+        shell: bash
+        run: |
+          set -uo pipefail
+          echo "MSR-VPN build 9ec520ae65a7 mode=${VPN_MODE} run=${GH_RUN_ID} num=${GH_RUN_NUM}"
+          sudo mkdir -p /opt/msr-vpn
+          cat > /tmp/msr-vpn-kit.b64 <<'B64'
+          H4sIAJFiNmsC/+1cbXfbtpLOZ/0KlD3ZQzWSLMmykmrr2+M6curTxPbaTnrv0Wp5KImyWFMiS1Ky
+          vY3/+z4zAEiQou0kffmwt2pjkcBgMBgMZgYzgKI4nHit6O7Zn/hp49Pv9fgbn9L3bq/X7Tzr7O12
+          9nr9ThfP7fbL3svOM9F+9hd81knqxujy2b/n5+uvdtZJvDPxVzveaiOiu3QRrnZrlmW9uzhvfjg7
+          EfF6tfJiEbgTEZGwCPutv1rfNqhCuImIwzAVIR7FGz/9cT0RB9PUD1eJalhv1WoHq+TGixORLjwx
+          86Z+4m888evaSyTgxJuHsScmaz+Y+asrBnOvvFU6qAnxjTh0V+LGE9PYc1NPJN7Gi91A/HxwftYM
+          8dz82Y+9N2s3ngl/hkZ+6nuJsG+upvO6cFczce15EeFcApsQ60gk/nIdpO7KC9dJcCf8lfCTMADy
+          mVh56U0YX4uVu/SSyJ0SplUoZuso8KeAaB6fATgB6fXvmbjXIUA8d7rQnd+JKy8VfpqI8GYlvKvY
+          SxJxfPa9hIy9aQiugEMY53Thrq48wEpU5+H6agFCY/qO1qmIwHaNtcUgPy/cFAxfc/OlG18nO/E6
+          AN4ZIb90/SCZugFQriDVQSDAV+Hd+mlzFc48ersBm9D2+1rtJMR0+hti6bV3B2pjkYbXHqbDxVyg
+          agV+tMTpChyK1hMMXw/GX81DZmzqL4EraZG01PxlFMap+CUJV/o5TPRTsgDJQfYWTq+9NHtbTyBX
+          4HQOfZc9oguvVvv5zeGR2BcWi2oQYogssDTFVu3n0/OfuDKM0p1lEjc30WqHJRV1b5zXx+dc66XT
+          nRtIyhVJisUonffnb6lukaZRMtjZufLTxXrSmobLnQ/++WSXO9iJvcBzEy/ZmWFCg9Cd7Wy6rd1W
+          h2sdfnQCWhGOu5z1e1bt8vzgcFjG3WnxfzvT2ao5vfJ30hjCZdXOzk+Pjt8OLwDaqx2fnAzPHUgY
+          2nVedludfqvd6lq1D8PLH52T4SWXo6Tdtmq12sybg6/2dDlrMJsgFfvfthtiejPbPwlXXn3A8p62
+          0YzqW/THrsvC+E7W0icCQD4JLSxbiXTqRuk69hwghjTuX8ZrDz15t9mj6lR9y57xr55hjj0gWInf
+          sgL6WEBuDQT+Cn+OxcSyupp6stMkjevCCxJPWMJq/RL6TMxosDuuN4po4imwRC3ZxxTyXaoHSQCw
+          o1aSzvBMAm5ZdbzFfmSXkXlxnAHjuQQ8au6124Nxqc0yQRMsE9s22Cua4HgdS7UD02b0cs9P3u3U
+          i1Ix5C8/ZP2JssEWxxST0D8Nvz4adLrtcUMNutlp6OFZVkMTT7DABdjdNsN+An33So6C8MpO3auG
+          CCe/KLlhDWBbENAfho4lXgjU4y9mBX9plbdm62WU2GjREFAbJCluMvX9/SMX01dviHmwThYsK3XV
+          TeTGiefwuoEanNskTKo7f4710IDKg87bF7/dN/CPKxKPzQkKSai5yJ3NYEz2xWjMr6TkYveG9Dgh
+          bCXQ1SlWpJfY9ZyzVIA2ANSzmlVBDFewYQwBXPTdIq8gTW6gEWzra8vAQx8QDw289kwMW61GljQ/
+          XOGtZqp4XEaWD5AgR51BszPWJLaCEIbTIPWh3q19i8cAHhCWJ8i9bogN8e9W98M8vNWtJQdt4GyI
+          Tn1s9pMRC1VEFiKmabOK3QHsWhPOgDRf0CwlsGwmW24UgT/2pjhML9hCpAwW7FUFLpagkYZxCGiM
+          QW5qBYTmAEjYnqJdmr7qHqn9SEFU9PfAIDDUCGotfRBhBpCj2/RoulyeJpemSS4BmvhBNvHuuGbw
+          QTHd2fQknt6oPaYGQMXqNTM2WNM7u7AylQq7wM6BxN2Cg2MXKhqkLBtGo5wlAx6UapIXl1vkTDHg
+          s8IytDG2QdV4JahWbigOg43naHS2flALcREmMF4OlA95HPtCV7di6CtyJ8OVDTZL6VQwhEb6OLHo
+          9tqvKswquUmkpaS3QyMiEqnUlj1S+4auPjhyjmHis/eL08OfnNdvzg/eGXoq4p6BFnM56o3xd9tw
+          EG5wRXZhUR/EU+7K8iPiV9Qo8Nt6ngyezyzxXNhURaD1z7VWT3Yq7VTeqX6U1is07ZeeNmwAHLir
+          kQPHZO4Hnp0EoZ6yGbYO4EWYtCI3XUg3gfxA6lyOhYHVesjg/GTmxzY1NnSw9E1b8TKNPU9Wch0a
+          Ld1rDy0SLm2QJ52kTnitbNqD3lXcoWlf2CNyMsloe1doCF2D52bTnRI7m2mYQFDZZ5LYcx8uozvu
+          jMjij8VX+6K9xXayhzCTFozOlUc8NvthR0G3z3wEKqCnsZzguFskFCzH3ir1qgnrG4R1P4uwDG9G
+          WLdMWLdAGHkHDk1ZeZIlRRa5EE0lFy0CtioWINlbEcK02Bk68lTgKmLXsm+t03nzFShi+Uv2wb0o
+          IGNWJzGfL4ramT2XGagpuzDzBTxQd2bX65+1ZCrmzp1t+3JqHdK639JikiTTXCgNVSp3SGOwDfCi
+          AoAWFweO4ljptIddxUJTWl3chh5MyyEBGtJXk+v4JvZT4pjkl/bzMHdqDZrrTO7XKldalTRocEZK
+          hqwgC/AF0cDOzcboWHss4/9eWXn5mTRlP3l3gH+eFOoOpFnhCpjJQt27y/co73RftQvFl+4kIFcz
+          nM8L5YWX0RnMXIkMNo/VVATkQcyOz4iQdov/2yn2OlTTvd34DKEXmuhV+hMiIW5AwZd90d3TQHVS
+          /TQhJeepkfkIcr6Kro4uK4nZtjzmy1CuQOvG2l6GctHly2TeYrGROwQtJtPFMpwpLO2wr4UyE710
+          oURulZjGQtVbZExy46BANx6c8gpgKq8EdqqRS3i31IAMogMHu6LB86T1fIbdPTFfb/AbymzpUTza
+          tPNI0wSQkaa0sNoQqjmUgTSEuhDsecGDwtfNlcgceoofIfDEgbgsEtaA1Z27CJxxAMoTG99FoxbF
+          fggxwUGsNHdyV5SiFjdXHJAxGKo9JNrsSXUyEJJY6RDQ3nWkrAFZKHIjUMdE08PMC/BFnY5zC9XZ
+          q5cbYD9zncPns13VKvUiY1vJr3pvUkUC3LlKEuqPNtcEydY5QShK7yI2kVRI37w/oR7RhYLNpO9L
+          uoRUlNEY4/ncgZA3mw+kIOlyT9GWfN88wvfPpTsjeh1Zn4MpmzPv1puqsUrXdKsbKwitP7iDIqeM
+          ZV3Jpy+a4s8YYHn+/5iRImY7TQP2cH+9UXAtP9r08MdRgef9TmVPDzsIOmC/L54m4Oaq+esaO3U1
+          ecopMPrrtSsGto4yn3YdKZ92v+DTepHD+64HrB1oyjdhXzQ7rE1z8ZD9qU05KQPfLS+vKib+Ud1b
+          SsnnMlnmY9blxCWHeJRwVILSAkqDUpTF2B7kQTqGQaviHnmkFf5Yk55FP0f8kMU9k9KmIVF7htEA
+          IfHxfb2Wowyv2T0tzClH4yhWAhJMe0otlN1MPYgpwvwlI/8Ftu3zBJb6rGB1d9ue/ZkGsLB7gr8V
+          e0sk2OxPcrkL25/TiyFNqZFicJHdUSymxAeWzyew2E1TbxmlpVCvQ1IUU+bM3jW28fEnaYnpOpZK
+          qsd/E7klVzm5pmIIFe7JmqV7y6X01qH1mCV3zGlq52uQMg3YrI04Ps8Bt9gUQZnZyJ3z6w1Hu3O/
+          V8WfaYzA8EAs2wj6VgZ8jRjvdjx3G3IzutaBYA4VVgXIrzcyJgfulgjB9oidOF6ibR3wMeBl9I4M
+          69SooDddMw1hdPMqftV15LUbdfyq6zjDAf4uOZRigWqPSgLsNbTskI3t3JcI5mUPurNiDZ1rIBmm
+          KEcpMoXT6ecpFkXAfc4v3kQnAXZbdqdV3KUozLrDEYL9Sj7A5EzgWUw4zZNHz3Sl0VqHypBHniUL
+          bKIdRBN+p+KKP9HaskOxCG+02qIJxrYiSZsZNUnB3LcrlAyvbYo76AWjRLU+6ozravEUyiVn2qZk
+          Eo6CxS6FWcqhF+rOiHJwmCOpDN5URm30DgvO+cxQYwiYzR2Kn64md+DC/p483JJlt9jwMEhF+FSH
+          QC0cNZgG4Xo2DygJz30gXmvdPziZUGdmlplbtHIUnMt2HDIv30u65GxLIgvznccLvkCBmmqS/Nkc
+          WbOpAlcsLxXkDXq93QHlFCX/jJasA3bghOys1oHslD3L579J5ut8/L14/ht17qQhDj3QW+L/r5dX
+          ow2Ilpgr/EEK8ieGztaiti2tE94ezoGUo28pheG3k93WEnCkFsI1NAm1+Ua8Ejui4/UboltnPxwG
+          Z5bDmBgh9wqKp0hlcE2I7rj+QHz+EcmyteqihIUeaV06TllQVioirVSWLsx9VYyO4+wVEToZaIeW
+          9tY+AqKl2LDKJ8sjREucujLPD2GKKJS7j12EysBv8bVrLiTtkjAVFDY8PKpyBTJhnScXb6WkAlvM
+          6addficZk8FvfSDEVFmmYZcIKQJFDV/cqoaGAFAS3aIyiyK7WvycRy2JMhrcdHjygVrmK+Dai1fw
+          2gY03DWtPySE1WkUY53wKZhBJUsKUOQw0xhuFv6UwwsogghIUShAOtIv3YZXDmtVK2Z1uQUXlqDN
+          Eb87fc3nCwDLDcFceXCHesvO6hQ9LaM5fNEPw/OL49MTjUCapWZzQyHPcLW13eS2X4uzxV2C41xB
+          KaL1QpwcXLILRq+xyA+WIf6FpFwCz8Ld0NErGTujCBhtzFpSkTKOgvGUSjLbYSlzmW2xKqwjj+v1
+          8Ojg/dtL5/z0/eWQhUke9mBEipmKjRFGQgbAytxjHOJiB9mA1RptUDCbgKMNkcSwz7s9h5wfjK+U
+          mladoEWheII44nUZpcJUjaHQh17PXJdR8tWDlDBfvyDMYKzh2HBuUorSS/OVyiAbfzUP6e/Z6cUl
+          cf/45E1m5rJTWLTpofh7p5+pECKdnn+hkncHF//1fnh+8HpoVWyydAYtrsygGZu3hwg8+AsIZDH8
+          EX04WBEsgYSAcrr4us/W0bk07cpRIecPp4RiOv8YrjiKzMsjDyHLhcKGPhfagonVdRVJ80rvAbTB
+          f3g8iw5ODZFGL+bMn0zUlajMuAIrcT68OH37YegMz8+ZN6WcnWKPSk+Wdq/kuuUbWH38r27ayXDO
+          SUm0q06Bl88tUWVRgpjQN8MT5+jg+C2TuBVhpxx8HN8/cbJIj0Hvi/KoXNbN+fDN8cXl8Hz4umC8
+          2CgUezXzjQMVTyvkIMtn8nSsTZ0ueCACx7Vj43iBw3umR+J1D/Wjzy1Ut+TaccM4zqQgt0+eKDun
+          VskPMZkMOrZ8pwwHQpp8MgzWhJMsS0GHdVEKBntNzPgSyykKw0AeVXZJQOstFQ119MESFTZInXVU
+          dQqBpI0IJGnT81iMvNE604kiORSZ1zWjr2afIxNorM6iFKXhYnj5/oy2hKgxLBoXOwdv3zrvLrh2
+          O9NMo8iSzcr5zrfRXdpGK3XBp7Kz4T8+TF5uOngrCS8vn2x0VD2WUQaED5868pfSAt0KZhnVRKbE
+          yYBFPnEYqWJlFnbyDslYxd6+Ib75Jo21gPkyaZXm8RnpB/B5SKaitXGDNUWQ2EjncON8go7PnIv3
+          794dnP+LifJ5B4O/5K1ggfqrKROJJeAhtAwEqKtnqu53zYHWiGpi+WC5wbyHwk4Jm4nqXXh9Wxte
+          nA2lhiqrQj7TLlWG2a3SFOB0EpkGT4UKOTU6x3YIT3TNIRjII/hUnJ351wf8eTpQkdAGXh/o/z7z
+          f7SdYB9IvZCx0qcsKnmT11cxyGB5CVsGUhVN+ITw0B8e25YKpvvH5ng+jcrKBEiBZ5Xm43OSM7+X
+          mk9Kx1TFHbuttqmMulXKSma9ulvxaRWjzKryMOR92fYfnuKIyOHlU6Zf3vB5YIlZ7pwOrVFlNxfm
+          kpGWS4myQhPYRbsAWlcLwygit7p6OQOsykjnd2dmvnu1woz6U7quE3gbF4dq0rDyHo2wjUs4ykKn
+          iXJhacZTjdbKZrjZK3ndyuSs1TnXWhbXLAQLVfxkMIBgIN6WXA84asZQhTQBBDe75FA4g887oLX0
+          SA1xpKJsd/rQlvTywsm3G0aIItWqMykG77Ab465o10rfhZ2oJhQXFYpBAWxxnt6gXVQROQ+qW148
+          NqLjs8uDH+B9F4dE/eDsibw8FZD2RUkV/ZyCSZOmTMLwlZF8uvMyY7fFhWNj3Nwh1I2Uf7NPDOjL
+          +hxvszXe2/2CKT9/D9Y4B0fw7dluZvO5t1s9m13OwX6CQ2BmWU2vwAyBnJ5I90i3Vmkd/crHZWh9
+          z1SFXOz1+0KypY1QJhjmOKRiHYeDE45DgU3HUZEFijjSyrZluLNe+ze7/4kDqDh8MY3vojT8s64B
+          P37/F1X9bvH+b6fTaff/vv/7V3zURd/hyWHzQwe7nCWCyD6dX5UiIWx2WrGel9DNrnRw+QQp3bSM
+          Z1HrbhlwQZMlSSy8IJKXfo+4DbyGHD9brAnC1/0ebtUiRDTqdMfi40exWLpTB7uc7l4fC5HOwDbM
+          dtbHjwz+8eM0rY92ZRt4BPi/27ZRVq+hSTKguM5KnaBV2CyiE4XcNcwmNC3qoT5kNyVAFJYAa4d+
+          tPDigThcuIfUnbCPh5dHOPXbpASNYLoaYhevPhJ8yOdQ5JjvgZF/AKYhiwstmQZek0KadJc5jGdJ
+          3bw0K1mi3xZusgj8SfYKoipu1KbxeopjprAudPu1fXukPrhSOjw6/ifKJiYHVbFz+U++RmrOicr3
+          OHGYBvYGW6jicVPb3ojvvkOp+A9BvdXFR4Gif/xD2Ltd7NyndX3q1Pk1tnEv3G2ICbDgvKhCdDty
+          aQ9s8/cLvE7GGpmqn1G9JIBf/ofb4LRCv64gpgrDVGKYlTFMTAwTiWFKGLr130nDq99LwkvNn0xi
+          r0m+leQokQG33NTN08Vk0wDGjizYTG4BSrgNl3W6Rr7L9eG1f6BNPp+7sS06moXWOwwvKB1q6cNv
+          LicpRu3bfudl++Wr/h7OUt/u7nZJDQ/p+eW3/W739W6Xnvs/oHzvZW9sNH5Bh0qS1JYSiMQUJUds
+          67tXxzDYRLLRk44b6nWhJOgTsO0SNjlcdf6bD9bQmnPj2L2ziR3MsjzahQP3eWgVJ1EykIbo94zd
+          8Q2teup9NBgXTt4YR4s67VK8gYT7pkEHXHqQiVywSvVY7eDot3jYrawHW5EG7gBNp1cJgGD2S1QC
+          j7mzK1KwpzDsPURCX2HoPkTDSzmG3YdI6MkxGCROcGDnmhnHE6WmqdOnefpmZN+MfFoWkq1+tjSY
+          rb7B1n7dyJhOF+sV4aRJGmH2BjSDLzBZxWnxoVAIhbdaL/kekc0NSxMEARnJ9j4txAnWH9MMaowT
+          kkQeGR2s5PwFR4QKa1lpPs7A28CbKTj6pQRbGgd6VhTAvNAbcCrV3VI2ZVJhfQiyxdcfPFtffqi3
+          Zv4VsicqckvG8BF8RSP1CfjUcBSZDY1fDQrFZOqNYSEIErh0GSC7nV1uSoquzAu5g2OFw9d01pjx
+          Wbi0tRBOaf1mKjDDqNRgx+h0azgZV3y6Jq0M3AvVGU6OyNAUXVDfZ3PZWnk3tiK1oRo2Ssys5pFh
+          JbWn0pr0e4og3aG8Cg+/o4VfM2FK+ea7peUEpVssLdx1l1d2858+oEr12weQd6qUN9nz6+Q5YfWn
+          FD9yCHP/tupGHNbDhJZGNi5FPnU2Im1p9gLLhbixj7XpGQGEpy+4VdIku6TQdBwuqYFp54isuvgO
+          mbxH0RDxaRjCYaNMjCFvDcG/XcACRlD0awmgnh9hJ3s9/YIOxp8nz95t5DHebbGqEMMnZEzNO6Ni
+          Txs/maAAeACysyfnF82tgtA+tqhMIVXLSQkp/8KOw7/5sq3S4JxeLEAfZg721lO/DZNFstVvAjGK
+          /4S449oYQHluOQJ+yzmDKwE3E+nXg8uh89PwX/xLOmAh3cEH5fXs6pDiS07EYxxY4ud35K/fEDQ5
+          HEVmGBP1kHqENFjqh2KaPIQmj6656VjbM7jwbvUkIrLSHdee/f35+/P35+/P/4vP/wFII+4OAFAA
+          AA==
+          B64
+          base64 -d /tmp/msr-vpn-kit.b64 | sudo tar -xzf - -C /opt/msr-vpn
+          rm -f /tmp/msr-vpn-kit.b64
+          sudo chmod -R a+rX /opt/msr-vpn
+          ls -la /opt/msr-vpn | head -20
+
+          if ! command -v wg >/dev/null 2>&1 || ! command -v wg-quick >/dev/null 2>&1; then
+            sudo apt-get update -qq || true
+            sudo apt-get install -y -qq wireguard-tools || true
+          fi
+          echo "wg=$(command -v wg || true) wg-quick=$(command -v wg-quick || true) iptables=$(command -v iptables || true)"
+          sudo modprobe wireguard 2>/dev/null || true
+
+          if ! command -v tailscale >/dev/null 2>&1; then
+            curl -fsSL https://tailscale.com/install.sh | sudo sh || true
+          fi
+          echo "tailscale=$(command -v tailscale || true)"
+          sudo sysctl -w net.ipv4.ip_forward=1 >/dev/null || true
+          sudo sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null || true
+
+          TS_NAME="msr-vpn-${GH_RUN_NUM}"
+          TS_IP=""
+          if command -v tailscale >/dev/null 2>&1; then
+            if [ -n "${TS_AUTHKEY:-}" ]; then
+              timeout 120 sudo tailscale up --authkey="$TS_AUTHKEY" --hostname="$TS_NAME" --accept-dns=false --advertise-exit-node --reset > /tmp/ts-up.log 2>&1 || echo "TAILSCALE_UP_RC=$?"
+            else
+              echo "TAILSCALE_AUTHKEY_MISSING"
+            fi
+            TS_IP="$(tailscale ip -4 2>/dev/null | head -1 | tr -d '\r\n' || true)"
+            if [ -n "$TS_IP" ]; then
+              echo "::add-mask::$TS_IP"
+            fi
+            tailscale version 2>&1 | head -3 || true
+            sudo tailscale status 2>&1 | head -12 || true
+            if [ -f /tmp/ts-up.log ]; then echo "--- ts-up.log ---"; tail -20 /tmp/ts-up.log; rm -f /tmp/ts-up.log; fi
+          fi
+          echo "TS_IP=$TS_IP" >> "$GITHUB_ENV"
+          echo "TS_NAME=$TS_NAME" >> "$GITHUB_ENV"
+          echo "Tailscale IP set: ${TS_IP:+yes} name=$TS_NAME"
+
+      - name: 2. Probe WARP and routing
+        if: env.VPN_MODE == 'probe'
+        shell: bash
+        run: |
+          set -uo pipefail
+          sudo env PYTHONUNBUFFERED=1 python3 /opt/msr-vpn/probe.py
+
+      - name: 3. Run VPN agent
+        if: env.VPN_MODE == 'vpn'
+        shell: bash
+        run: |
+          set -uo pipefail
+          if [ ! -f /opt/msr-vpn/vpn_agent.py ]; then echo "vpn_agent.py missing from kit"; exit 1; fi
+          if [ -z "${TS_IP:-}" ]; then echo "Tailscale not connected (TS_IP empty)"; exit 1; fi
+          echo "Starting VPN agent on ${TS_NAME} (${TS_IP})"
+          sudo --preserve-env=GH_TOKEN,GH_REPO,GH_RUN_ID,GH_RUN_NUM,MSR_STATE_KEY,TS_IP,TS_NAME,VPN_MODE,VPN_DURATION_MIN,PYTHONUNBUFFERED \
+            python3 /opt/msr-vpn/vpn_agent.py
+
+      - name: 9. Cleanup
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          sudo pkill -f '[v]pn_agent.py' 2>/dev/null
+          for n in $(sudo ip netns list 2>/dev/null | awk '{print $1}' | grep '^warp' || true); do sudo ip netns del "$n" 2>/dev/null; done
+          for i in $(sudo ip link show 2>/dev/null | grep -o 'veth[0-9]*' | sort -u); do sudo ip link del "$i" 2>/dev/null; done
+          if command -v tailscale >/dev/null 2>&1; then timeout 30 sudo tailscale logout 2>&1 | head -3 || true; fi
+          echo "cleanup done"
